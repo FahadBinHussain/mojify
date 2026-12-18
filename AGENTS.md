@@ -131,6 +131,24 @@ break again — when it does, first try a fresh wa-js release, then flip
 `waitForAck` to `true` for honest failure surfaced in the popup (it was kept
 `false` deliberately for speed).
 
+Second breakage signature (2026-12-18, v1.3.15): insertion fails outright
+with the generic "WhatsApp internal send failed" — `sendFileMessage` throws
+because WhatsApp moved its media-prep internals (`prepRawMedia`/
+`uploadProductImage`; wa-js fixed the bindings in 4.7.1, media upload in
+4.6.1). Live state then: WhatsApp Web 2.3000.1059812059, bundled WPP 4.5.0
+`isReady` with chat API present and `getActiveChat()` fine — only the send
+path was dead, so "bridge ready" does NOT prove sending works. Bundle bumped
+v4.5.0 → **v4.8.6**. Two code lessons from the same fix:
+
+- The injected async send func must catch its own throws and return
+  `{success: false, error}`: a rejected injected func makes
+  `chrome.scripting.executeScript` resolve with `undefined`, and the popup
+  can only show a generic failure — the real reason is lost.
+- `ensureWhatsAppInternalBridge` re-injects when the page's `WPP.version`
+  is older than `WHATSAPP_WAJS_VERSION` (popup.js const, bump it together
+  with the vendor file), so an already-open WhatsApp tab does not keep the
+  broken bundle until reload.
+
 ## Instagram send path (v1.2.0)
 
 Instagram DMs (`instagram.com/direct`) attach media through a **hidden file

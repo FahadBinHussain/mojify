@@ -1959,6 +1959,24 @@ document.addEventListener('DOMContentLoaded', () => {
     return Array.isArray(results) && results[0] ? results[0].result : undefined;
   }
 
+  // Bundled wa-js version (extension/vendor/wppconnect-wa.js). Bump together
+  // with the vendor file: a whatsapp tab still running an older injected
+  // bundle gets re-injected instead of keeping the broken one until reload.
+  const WHATSAPP_WAJS_VERSION = '4.8.6';
+
+  function isOlderWaJsVersion(version) {
+    if (!version) return true;
+    const parse = (value) => String(value).split('.').map((part) => Number.parseInt(part, 10) || 0);
+    const current = parse(version);
+    const bundled = parse(WHATSAPP_WAJS_VERSION);
+    for (let i = 0; i < Math.max(current.length, bundled.length); i += 1) {
+      if ((current[i] || 0) !== (bundled[i] || 0)) {
+        return (current[i] || 0) < (bundled[i] || 0);
+      }
+    }
+    return false;
+  }
+
   async function ensureWhatsAppInternalBridge(tabId) {
     const getBridgeStatus = async () => getExecuteScriptResult(await chrome.scripting.executeScript({
       target: { tabId },
@@ -1972,7 +1990,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }));
 
     let status = await getBridgeStatus();
-    if (!status?.hasChatApi) {
+    if (!status?.hasChatApi || isOlderWaJsVersion(status?.version)) {
       await chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN',
@@ -2022,73 +2040,83 @@ document.addEventListener('DOMContentLoaded', () => {
         target: { tabId },
         world: 'MAIN',
         func: async (mediaDataUrl, uploadFilename, uploadMimeType, uploadNameText) => {
-          const timeout = (promise, ms) => Promise.race([
-            promise,
-            new Promise((_, reject) => {
-              setTimeout(() => reject(new Error('WhatsApp internal send timed out')), ms);
-            })
-          ]);
+          // Any throw in here must come back as { success: false, error }:
+          // a rejected injected func makes executeScript resolve undefined
+          // and the popup can only show a generic failure.
+          try {
+            const timeout = (promise, ms) => Promise.race([
+              promise,
+              new Promise((_, reject) => {
+                setTimeout(() => reject(new Error('WhatsApp internal send timed out')), ms);
+              })
+            ]);
 
-          const getSerializedId = (id) => {
-            if (!id) return '';
-            if (typeof id === 'string') return id;
-            if (id._serialized) return id._serialized;
-            if (id.user && id.server) return `${id.user}@${id.server}`;
-            if (typeof id.toString === 'function') return id.toString();
-            return '';
-          };
+            const getSerializedId = (id) => {
+              if (!id) return '';
+              if (typeof id === 'string') return id;
+              if (id._serialized) return id._serialized;
+              if (id.user && id.server) return `${id.user}@${id.server}`;
+              if (typeof id.toString === 'function') return id.toString();
+              return '';
+            };
 
-          if (!window.WPP?.chat?.sendFileMessage || !window.WPP?.chat?.getActiveChat) {
+            if (!window.WPP?.chat?.sendFileMessage || !window.WPP?.chat?.getActiveChat) {
+              return {
+                success: false,
+                error: 'WA-JS chat API is unavailable'
+              };
+            }
+
+            const activeChat = window.WPP.chat.getActiveChat();
+            const chatId = getSerializedId(activeChat?.id);
+            if (!chatId) {
+              return {
+                success: false,
+                error: 'Open a WhatsApp chat first'
+              };
+            }
+
+            const normalizedMimeType = String(uploadMimeType || '').toLowerCase();
+            const normalizedNameText = String(uploadNameText || '').trim().slice(0, 96);
+            const mediaType = normalizedMimeType.startsWith('video/')
+              ? 'video'
+              : normalizedMimeType.startsWith('image/')
+                ? 'image'
+                : 'document';
+
+            const options = {
+              type: mediaType,
+              filename: uploadFilename || 'mojify-media',
+              mimetype: uploadMimeType || undefined,
+              waitForAck: false
+            };
+
+            if (normalizedNameText) {
+              options.caption = normalizedNameText;
+            }
+
+            if (mediaType === 'video') {
+              options.isGif = true;
+            }
+
+            const sendResult = await timeout(
+              window.WPP.chat.sendFileMessage(chatId, mediaDataUrl, options),
+              30000
+            );
+
+            return {
+              success: true,
+              method: 'wa-js-sendFileMessage',
+              chatId,
+              hasCaption: Boolean(normalizedNameText),
+              resultType: typeof sendResult
+            };
+          } catch (error) {
             return {
               success: false,
-              error: 'WA-JS chat API is unavailable'
+              error: error?.message || 'WhatsApp internal send failed'
             };
           }
-
-          const activeChat = window.WPP.chat.getActiveChat();
-          const chatId = getSerializedId(activeChat?.id);
-          if (!chatId) {
-            return {
-              success: false,
-              error: 'Open a WhatsApp chat first'
-            };
-          }
-
-          const normalizedMimeType = String(uploadMimeType || '').toLowerCase();
-          const normalizedNameText = String(uploadNameText || '').trim().slice(0, 96);
-          const mediaType = normalizedMimeType.startsWith('video/')
-            ? 'video'
-            : normalizedMimeType.startsWith('image/')
-              ? 'image'
-              : 'document';
-
-          const options = {
-            type: mediaType,
-            filename: uploadFilename || 'mojify-media',
-            mimetype: uploadMimeType || undefined,
-            waitForAck: false
-          };
-
-          if (normalizedNameText) {
-            options.caption = normalizedNameText;
-          }
-
-          if (mediaType === 'video') {
-            options.isGif = true;
-          }
-
-          const sendResult = await timeout(
-            window.WPP.chat.sendFileMessage(chatId, mediaDataUrl, options),
-            30000
-          );
-
-          return {
-            success: true,
-            method: 'wa-js-sendFileMessage',
-            chatId,
-            hasCaption: Boolean(normalizedNameText),
-            resultType: typeof sendResult
-          };
         },
         args: [dataUrl, filename, mimeType, nameText]
       }));
